@@ -10,6 +10,13 @@ from streamlit_autorefresh import st_autorefresh
 import psycopg2
 from psycopg2.extras import RealDictCursor
 
+from trade_in_capture import (
+    TradeInCaptureError,
+    db_capture_trade_in_interaction,
+    trade_in_undo_block_reason,
+    verify_new22_schema,
+)
+
 # --------------- Page config ---------------
 st.set_page_config(
     page_title="KO Repairs — Footfall",
@@ -221,10 +228,12 @@ def db_summary_for_day(d):
 
 
 def db_undo_last_interaction(d):
-    """Undo the most recent new-style front-counter interaction for the day."""
+    """
+    Undo the most recent new-style front-counter interaction for the day.
+    Returns (success, message) where message is set when undo is blocked.
+    """
     conn = get_db()
     with conn.cursor() as cur:
-        # Find the latest categorised total row.
         cur.execute("""
             SELECT id, category, event_group_id
             FROM footfall
@@ -237,20 +246,23 @@ def db_undo_last_interaction(d):
         """, (d,))
         row = cur.fetchone()
         if not row:
-            return False
+            return False, None
 
         total_id = row["id"]
         category = row["category"]
         event_group_id = row.get("event_group_id")
 
+        if category == "trade_in_enquiry":
+            block = trade_in_undo_block_reason(cur, total_id)
+            if block:
+                return False, block
+
         if event_group_id:
-            # Delete linked companion first because parent_event_id references primary.
             cur.execute(
                 "DELETE FROM footfall WHERE parent_event_id = %s OR (event_group_id = %s AND type = 'operational');",
                 (total_id, event_group_id),
             )
         elif category in {"drop_off", "pick_up"}:
-            # Legacy fallback for older unlinked Streamlit pairs only.
             cur.execute("""
                 DELETE FROM footfall
                 WHERE id = (
@@ -262,7 +274,80 @@ def db_undo_last_interaction(d):
             """, (d, total_id))
 
         cur.execute("DELETE FROM footfall WHERE id = %s;", (total_id,))
-        return True
+        return True, None
+
+
+def _open_trade_in_capture_session(business_day: date) -> None:
+    st.session_state.trade_in_capture = {
+        "day": business_day.isoformat(),
+        "client_request_id": str(uuid.uuid4()),
+        "device": "",
+        "notes": "",
+        "error": None,
+    }
+
+
+def _close_trade_in_capture_session() -> None:
+    st.session_state.trade_in_capture = None
+
+
+@st.dialog("Trade-in opportunity")
+def trade_in_capture_dialog():
+    cap = st.session_state.get("trade_in_capture")
+    if not cap:
+        return
+
+    st.caption(
+        "Record the device the customer may trade in. No valuation or contact details required."
+    )
+    st.caption(f"Business date: {cap['day']}")
+
+    device = st.text_input(
+        "Item / device",
+        value=cap.get("device", ""),
+        placeholder="e.g. iPhone 14 Pro Max",
+        key="trade_in_capture_device",
+    )
+    notes = st.text_area(
+        "Notes (optional)",
+        value=cap.get("notes", ""),
+        placeholder="Condition, storage, accessories…",
+        key="trade_in_capture_notes",
+    )
+
+    if cap.get("error"):
+        st.error(cap["error"])
+
+    cancel_col, save_col = st.columns(2)
+    with cancel_col:
+        if st.button("Cancel", use_container_width=True, key="trade_in_capture_cancel"):
+            _close_trade_in_capture_session()
+            st.rerun()
+    with save_col:
+        if st.button("Save", type="primary", use_container_width=True, key="trade_in_capture_save"):
+            cap["device"] = device
+            cap["notes"] = notes
+            try:
+                conn = get_db()
+                result = db_capture_trade_in_interaction(
+                    conn,
+                    day=cap["day"],
+                    device_description=device,
+                    notes=notes or None,
+                    client_request_id=cap["client_request_id"],
+                )
+                _close_trade_in_capture_session()
+                toast = "Trade-in opportunity saved"
+                if result.idempotent_replay:
+                    toast = "Trade-in opportunity already saved"
+                st.toast(toast, icon="✅")
+                st.rerun()
+            except TradeInCaptureError as err:
+                cap["error"] = str(err)
+                st.rerun()
+            except Exception as err:
+                cap["error"] = f"Could not save trade-in: {err}"
+                st.rerun()
 
 
 
@@ -508,6 +593,8 @@ if "remote_staff" not in st.session_state:
     st.session_state.remote_staff = "Josh"
 if "remote_contact_kind" not in st.session_state:
     st.session_state.remote_contact_kind = "new_enquiry"
+if "trade_in_capture" not in st.session_state:
+    st.session_state.trade_in_capture = None
 
 # Auto-refresh summaries every 15 seconds.
 st_autorefresh(interval=15000, key="tick")
@@ -586,7 +673,16 @@ with r1c1:
 with r1c2:
     category_button("🔧\nRepair Enquiry", "repair_enquiry", "Repair enquiry saved")
 with r1c3:
-    category_button("💷\nTrade-in Enquiry", "trade_in_enquiry", "Trade-in enquiry saved")
+    if st.button(
+        "💷\nTrade-in Enquiry",
+        key="btn_trade_in_enquiry",
+        use_container_width=True,
+    ):
+        _open_trade_in_capture_session(st.session_state.selected_day)
+        st.rerun()
+
+if st.session_state.trade_in_capture is not None:
+    trade_in_capture_dialog()
 
 r2c1, r2c2, r2c3 = st.columns(3)
 with r2c1:
@@ -648,11 +744,29 @@ with rsu2:
 with st.expander("🛠️ Admin"):
     st.write("Clicks are written to PostgreSQL immediately — no 10-minute queue.")
     if st.button("↩️ Undo last front-counter entry"):
-        if db_undo_last_interaction(st.session_state.selected_day):
+        ok, block_msg = db_undo_last_interaction(st.session_state.selected_day)
+        if ok:
             st.success("Last entry removed.")
             st.rerun()
+        elif block_msg:
+            st.warning(block_msg)
         else:
             st.info("No new-style front-counter entries to remove for this date.")
+
+    with st.expander("Database compatibility (read-only)"):
+        try:
+            conn = get_db()
+            with conn.cursor() as cur:
+                missing = verify_new22_schema(cur)
+            if missing:
+                st.warning(
+                    "Mega Dash NEW-22 migrations may be missing on this database:\n\n"
+                    + "\n".join(f"- {item}" for item in missing)
+                )
+            else:
+                st.success("NEW-22 trade-in capture schema is present.")
+        except Exception as err:
+            st.caption(f"Could not verify schema: {err}")
 
     st.write("Staff interaction corrections")
     u1, u2 = st.columns(2)
